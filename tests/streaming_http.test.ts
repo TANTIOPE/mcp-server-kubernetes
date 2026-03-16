@@ -5,19 +5,9 @@ import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import http from "http";
 import { pingSchema } from "../src/tools/ping.js";
 import { findAvailablePort } from "./port-helper.js";
-
-// Simple type guard for ListToolsResponse
-function isListToolsResponse(data: any): boolean {
-  return (
-    data &&
-    data.jsonrpc === "2.0" &&
-    data.result &&
-    Array.isArray(data.result.tools)
-  );
-}
+import type { ServerFactory } from "../src/server-factory.js";
 
 describe("Streamable HTTP Server", () => {
-  let server: Server;
   let httpServer: http.Server;
   let port: number;
   let url: string;
@@ -26,19 +16,20 @@ describe("Streamable HTTP Server", () => {
     port = await findAvailablePort(3001);
     url = `http://localhost:${port}/mcp`;
 
-    // Create a server and register a handler for list_tools
-    server = new Server(
-      { name: "test-stream-server", version: "1.0.0" },
-      { capabilities: { tools: {} } } // Enable the tools capability
-    );
-    server.setRequestHandler(ListToolsRequestSchema, async () => {
-      return {
-        tools: [pingSchema], // Return a simple tool schema
-      };
-    });
+    // Create a server factory (new per-session pattern)
+    const createServer: ServerFactory = () => {
+      const server = new Server(
+        { name: "test-stream-server", version: "1.0.0" },
+        { capabilities: { tools: {} } },
+      );
+      server.setRequestHandler(ListToolsRequestSchema, async () => {
+        return { tools: [pingSchema] };
+      });
+      return server;
+    };
 
     process.env.PORT = port.toString();
-    httpServer = startStreamableHTTPServer(server);
+    httpServer = startStreamableHTTPServer(createServer);
   });
 
   afterAll(async () => {
@@ -51,58 +42,99 @@ describe("Streamable HTTP Server", () => {
   });
 
   test("should respond to readiness check", async () => {
-    try {
-      // Send a GET request to the /ready endpoint
-      const readyUrl = `http://localhost:${port}/ready`;
-      const response = await fetch(readyUrl, {
-        method: "GET",
-        headers: {
-          accept: "application/json",
-        },
-      });
+    const readyUrl = `http://localhost:${port}/ready`;
+    const response = await fetch(readyUrl, {
+      method: "GET",
+      headers: { accept: "application/json" },
+    });
 
-      expect(response.status).toBe(200);
+    expect(response.status).toBe(200);
+    const responseJson = await response.json();
+    expect(responseJson.status).toBe("ready");
+  });
 
-      const responseJson = await response.json();
-      expect(responseJson.status).toBe("ready");
-    } catch (error) {
-      console.error("Error during readiness check:", error);
-      throw error;
-    }
+  test("should reject non-initialize requests without session", async () => {
+    const listToolsRequest = {
+      jsonrpc: "2.0" as const,
+      method: "tools/list" as const,
+      params: {},
+      id: 2,
+    };
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify(listToolsRequest),
+    });
+    // Without a session, non-initialize requests should be rejected
+    expect(response.status).toBe(400);
   });
 
   test("should handle a full MCP session lifecycle", async () => {
-    try {
-      // Send a POST request and verify the response on the same channel
-      const listToolsRequest = {
-        jsonrpc: "2.0" as const,
-        method: "tools/list" as const,
-        params: {},
-        id: 2,
-      };
-      const postResponse = await fetch(url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          accept: "application/json, text/event-stream",
-        },
-        body: JSON.stringify(listToolsRequest),
-      });
-      expect(postResponse.status).toBe(200);
+    // Step 1: Send initialize request to create a session
+    const initRequest = {
+      jsonrpc: "2.0" as const,
+      method: "initialize" as const,
+      params: {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "1.0.0" },
+      },
+      id: 1,
+    };
 
-      // The response is expected directly on the POST request for this transport implementation
-      const postResponseText = await postResponse.text();
-      const messageLine = postResponseText
-        .split("\n")
-        .find((line) => line.startsWith("data:"));
+    const initResponse = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify(initRequest),
+    });
+    expect(initResponse.status).toBe(200);
 
-      expect(messageLine).toBeDefined();
-      const postResponseJson = JSON.parse(messageLine!.replace(/^data: /, ""));
-      expect(isListToolsResponse(postResponseJson)).toBe(true);
-      expect(postResponseJson.result.tools[0].name).toBe("ping");
-    } catch (error) {
-      console.error("Error during POST request:", error);
-      throw error;
-    }
+    // Extract session ID from response header
+    const sessionId = initResponse.headers.get("mcp-session-id");
+    expect(sessionId).toBeDefined();
+
+    // Parse the initialize response
+    const initResponseText = await initResponse.text();
+    const initDataLine = initResponseText
+      .split("\n")
+      .find((line) => line.startsWith("data:"));
+    expect(initDataLine).toBeDefined();
+
+    // Step 2: Send tools/list using the session
+    const listToolsRequest = {
+      jsonrpc: "2.0" as const,
+      method: "tools/list" as const,
+      params: {},
+      id: 2,
+    };
+
+    const toolsResponse = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        accept: "application/json, text/event-stream",
+        "mcp-session-id": sessionId!,
+      },
+      body: JSON.stringify(listToolsRequest),
+    });
+    expect(toolsResponse.status).toBe(200);
+
+    const toolsResponseText = await toolsResponse.text();
+    const toolsDataLine = toolsResponseText
+      .split("\n")
+      .find((line) => line.startsWith("data:"));
+    expect(toolsDataLine).toBeDefined();
+
+    const toolsResponseJson = JSON.parse(toolsDataLine!.replace(/^data: /, ""));
+    expect(toolsResponseJson.jsonrpc).toBe("2.0");
+    expect(toolsResponseJson.result).toBeDefined();
+    expect(Array.isArray(toolsResponseJson.result.tools)).toBe(true);
+    expect(toolsResponseJson.result.tools[0].name).toBe("ping");
   });
 });

@@ -2,30 +2,55 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import express from "express";
 import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { createAuthMiddleware, isAuthEnabled } from "./auth.js";
+import type { ServerFactory } from "../server-factory.js";
 
-export function startSSEServer(server: Server) {
+/**
+ * Start an SSE server with per-connection Server instances.
+ *
+ * Each SSE connection gets its own Server + Transport pair, avoiding the
+ * single-transport limitation of Protocol.connect() and preventing the
+ * unbounded transport array leak from the original implementation.
+ *
+ * Pattern adapted from datadog-mcp-server.
+ */
+export function startSSEServer(createServer: ServerFactory): void {
   const app = express();
 
-  // Create auth middleware - when MCP_AUTH_TOKEN is set, requires X-MCP-AUTH header
   const authMiddleware = createAuthMiddleware();
 
-  // Currently just copying from docs & allowing for multiple transport connections: https://modelcontextprotocol.io/docs/concepts/transports#server-sent-events-sse
-  // Note: When MCP_AUTH_TOKEN is set, requests require X-MCP-AUTH header for authentication
-  let transports: Array<SSEServerTransport> = [];
+  // Session map: sessionId → { server, transport }
+  const sessions = new Map<
+    string,
+    { server: Server; transport: SSEServerTransport }
+  >();
 
   app.get("/sse", authMiddleware, async (req, res) => {
     const transport = new SSEServerTransport("/messages", res);
-    transports.push(transport);
+    const server = createServer();
+
+    sessions.set(transport.sessionId, { server, transport });
+    console.log(
+      `[MCP] SSE session created: ${transport.sessionId} (active: ${sessions.size})`,
+    );
+
+    res.on("close", () => {
+      console.log(
+        `[MCP] SSE session closed: ${transport.sessionId} (active: ${sessions.size - 1})`,
+      );
+      sessions.delete(transport.sessionId);
+      transport.close();
+      server.close();
+    });
+
     await server.connect(transport);
   });
 
   app.post("/messages", authMiddleware, (req, res) => {
-    const transport = transports.find(
-      (t) => t.sessionId === req.query.sessionId
-    );
+    const sessionId = req.query.sessionId as string;
+    const session = sessions.get(sessionId);
 
-    if (transport) {
-      transport.handlePostMessage(req, res);
+    if (session) {
+      session.transport.handlePostMessage(req, res);
     } else {
       res
         .status(404)
@@ -33,16 +58,15 @@ export function startSSEServer(server: Server) {
     }
   });
 
-  app.get("/health", async (req: express.Request, res: express.Response) => {
+  app.get("/health", async (_req: express.Request, res: express.Response) => {
     res.json({ status: "ok" });
   });
 
-  app.get("/ready", async (req: express.Request, res: express.Response) => {
+  app.get("/ready", async (_req: express.Request, res: express.Response) => {
     try {
-      // We can add more checks if required
-      // For now, we'll consider the server ready if it can respond to this request
       res.json({
         status: "ready",
+        activeSessions: sessions.size,
         timestamp: new Date().toISOString(),
       });
     } catch (error) {
@@ -50,7 +74,7 @@ export function startSSEServer(server: Server) {
       res.status(503).json({
         status: "not ready",
         reason: "Server initialization incomplete",
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       });
     }
   });
@@ -58,20 +82,20 @@ export function startSSEServer(server: Server) {
   let port = 3000;
   try {
     port = parseInt(process.env.PORT || "3000", 10);
-  } catch (e) {
+  } catch {
     console.error(
-      "Invalid PORT environment variable, using default port 3000."
+      "Invalid PORT environment variable, using default port 3000.",
     );
   }
 
   const host = process.env.HOST || "localhost";
   app.listen(port, host, () => {
     console.log(
-      `mcp-kubernetes-server is listening on port ${port}\nUse the following url to connect to the server:\nhttp://${host}:${port}/sse`
+      `mcp-kubernetes-server is listening on port ${port}\nUse the following url to connect to the server:\nhttp://${host}:${port}/sse`,
     );
     if (isAuthEnabled()) {
       console.log(
-        "Authentication enabled: X-MCP-AUTH header required for all MCP requests"
+        "Authentication enabled: X-MCP-AUTH header required for all MCP requests",
       );
     }
   });

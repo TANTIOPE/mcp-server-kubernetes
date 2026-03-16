@@ -1,100 +1,144 @@
 import express from "express";
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { randomUUID } from "node:crypto";
 import http from "http";
 import { createAuthMiddleware, isAuthEnabled } from "./auth.js";
+import type { ServerFactory } from "../server-factory.js";
 
-export function startStreamableHTTPServer(server: Server): http.Server {
+/**
+ * Start a Streamable HTTP server with per-session Server instances.
+ *
+ * Each new MCP session (identified by an `initialize` request) gets its own
+ * Server + Transport pair, avoiding the single-transport limitation of
+ * Protocol.connect(). Subsequent requests reuse the session via the
+ * `mcp-session-id` header.
+ *
+ * Pattern adapted from datadog-mcp-server.
+ */
+export function startStreamableHTTPServer(
+  createServer: ServerFactory,
+): http.Server {
   const app = express();
   app.use(express.json());
 
-  // Create auth middleware - when MCP_AUTH_TOKEN is set, requires X-MCP-AUTH header
   const authMiddleware = createAuthMiddleware();
 
-  app.post("/mcp", authMiddleware, async (req: express.Request, res: express.Response) => {
-    // In stateless mode, create a new instance of transport and server for each request
-    // to ensure complete isolation. A single instance would cause request ID collisions
-    // when multiple clients connect concurrently.
+  // Session map: sessionId → transport (server is connected via transport.onclose lifecycle)
+  const sessions: Record<string, StreamableHTTPServerTransport> = {};
 
-    try {
-      // DNS rebinding protection is disabled by default for backwards compatibility. If you are running this server
-      // locally, make sure to set DNS_REBINDING_PROTECTION=true
-      const enableDnsRebindingProtection =
-        process.env.DNS_REBINDING_PROTECTION === "true";
-      const allowedHosts = process.env.DNS_REBINDING_ALLOWED_HOST
-        ? [process.env.DNS_REBINDING_ALLOWED_HOST]
-        : ["127.0.0.1"];
+  const enableDnsRebindingProtection =
+    process.env.DNS_REBINDING_PROTECTION === "true";
+  const allowedHosts = process.env.DNS_REBINDING_ALLOWED_HOST
+    ? [process.env.DNS_REBINDING_ALLOWED_HOST]
+    : ["127.0.0.1"];
 
-      const transport: StreamableHTTPServerTransport =
-        new StreamableHTTPServerTransport({
-          sessionIdGenerator: undefined,
-          enableDnsRebindingProtection,
-          allowedHosts,
-        });
-      res.on("close", () => {
-        transport.close();
-        // Note: server.close() should NOT be called here as server is shared
-        // across all requests. Calling it would close the global MCP Server
-        // instance and cause the Node.js process to exit. Only the transport
-        // instance needs to be closed when the HTTP connection ends.
-      });
-      await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
-    } catch (error) {
-      console.error("Error handling MCP request:", error);
-      if (!res.headersSent) {
-        res.status(500).json({
+  app.post(
+    "/mcp",
+    authMiddleware,
+    async (req: express.Request, res: express.Response) => {
+      const sessionId = req.headers["mcp-session-id"] as string | undefined;
+
+      try {
+        let transport: StreamableHTTPServerTransport;
+
+        if (sessionId && sessions[sessionId]) {
+          // Reuse existing session
+          transport = sessions[sessionId];
+        } else if (!sessionId && isInitializeRequest(req.body)) {
+          // New session — create dedicated server + transport pair
+          transport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: () => randomUUID(),
+            onsessioninitialized: (id) => {
+              sessions[id] = transport;
+              console.log(`[MCP] Session initialized: ${id}`);
+            },
+            enableDnsRebindingProtection,
+            allowedHosts,
+          });
+
+          transport.onclose = () => {
+            if (transport.sessionId) {
+              delete sessions[transport.sessionId];
+              console.log(`[MCP] Session closed: ${transport.sessionId}`);
+            }
+          };
+
+          const server = createServer();
+          await server.connect(transport);
+        } else {
+          res.status(400).json({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: "Invalid session. Send an initialize request first.",
+            },
+            id: null,
+          });
+          return;
+        }
+
+        await transport.handleRequest(req, res, req.body);
+      } catch (error) {
+        console.error("Error handling MCP request:", error);
+        if (!res.headersSent) {
+          res.status(500).json({
+            jsonrpc: "2.0",
+            error: { code: -32603, message: "Internal server error" },
+            id: null,
+          });
+        }
+      }
+    },
+  );
+
+  // GET /mcp — SSE notifications for existing sessions
+  app.get(
+    "/mcp",
+    authMiddleware,
+    async (req: express.Request, res: express.Response) => {
+      const sessionId = req.headers["mcp-session-id"] as string;
+      const transport = sessions[sessionId];
+      if (transport) {
+        await transport.handleRequest(req, res);
+      } else {
+        res.status(400).json({
           jsonrpc: "2.0",
-          error: {
-            code: -32603,
-            message: "Internal server error",
-          },
+          error: { code: -32000, message: "Invalid session." },
           id: null,
         });
       }
-    }
-  });
+    },
+  );
 
-  // SSE notifications not supported in stateless mode
-  app.get("/mcp", authMiddleware, async (req: express.Request, res: express.Response) => {
-    console.log("Received GET MCP request");
-    res.writeHead(405).end(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        error: {
-          code: -32000,
-          message: "Method not allowed.",
-        },
-        id: null,
-      })
-    );
-  });
+  // DELETE /mcp — session termination
+  app.delete(
+    "/mcp",
+    authMiddleware,
+    async (req: express.Request, res: express.Response) => {
+      const sessionId = req.headers["mcp-session-id"] as string;
+      const transport = sessions[sessionId];
+      if (transport) {
+        await transport.handleRequest(req, res);
+      } else {
+        res.status(400).json({
+          jsonrpc: "2.0",
+          error: { code: -32000, message: "Invalid session." },
+          id: null,
+        });
+      }
+    },
+  );
 
-  // Session termination not needed in stateless mode
-  app.delete("/mcp", authMiddleware, async (req: express.Request, res: express.Response) => {
-    console.log("Received DELETE MCP request");
-    res.writeHead(405).end(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        error: {
-          code: -32000,
-          message: "Method not allowed.",
-        },
-        id: null,
-      })
-    );
-  });
-
-  app.get("/health", async (req: express.Request, res: express.Response) => {
+  app.get("/health", async (_req: express.Request, res: express.Response) => {
     res.json({ status: "ok" });
   });
 
-  app.get("/ready", async (req: express.Request, res: express.Response) => {
+  app.get("/ready", async (_req: express.Request, res: express.Response) => {
     try {
-      // We can add more checks if required
-      // For now, we'll consider the server ready if it can respond to this request
       res.json({
         status: "ready",
+        activeSessions: Object.keys(sessions).length,
         timestamp: new Date().toISOString(),
       });
     } catch (error) {
@@ -102,7 +146,7 @@ export function startStreamableHTTPServer(server: Server): http.Server {
       res.status(503).json({
         status: "not ready",
         reason: "Server initialization incomplete",
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       });
     }
   });
@@ -110,20 +154,20 @@ export function startStreamableHTTPServer(server: Server): http.Server {
   let port = 3000;
   try {
     port = parseInt(process.env.PORT || "3000", 10);
-  } catch (e) {
+  } catch {
     console.error(
-      "Invalid PORT environment variable, using default port 3000."
+      "Invalid PORT environment variable, using default port 3000.",
     );
   }
 
   const host = process.env.HOST || "localhost";
   const httpServer = app.listen(port, host, () => {
     console.log(
-      `mcp-kubernetes-server is listening on port ${port}\nUse the following url to connect to the server:\nhttp://${host}:${port}/mcp`
+      `mcp-kubernetes-server is listening on port ${port}\nUse the following url to connect to the server:\nhttp://${host}:${port}/mcp`,
     );
     if (isAuthEnabled()) {
       console.log(
-        "Authentication enabled: X-MCP-AUTH header required for all MCP requests"
+        "Authentication enabled: X-MCP-AUTH header required for all MCP requests",
       );
     }
   });
